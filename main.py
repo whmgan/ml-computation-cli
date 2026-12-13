@@ -1,0 +1,721 @@
+"""Interactive menu, input handling and orchestration of computation modules."""
+
+import os
+import sys
+from traceback import print_exc
+
+import numpy as np
+
+from common_utils import (
+    add_bias_column,
+    ensure_2d,
+    format_number,
+    parse_mixed_array,
+    parse_numeric_array,
+    pretty_print_array,
+    print_error_summary,
+    validate_same_feature_count,
+    validate_same_sample_count,
+)
+from decision_tree_utils import (
+    print_classification_impurity_summary,
+    print_regression_split_candidates,
+    print_regression_threshold_summary,
+    regression_threshold_summary,
+    find_best_regression_split,
+)
+from gradient_descent import gradient_descent, infer_variables, print_gradient_descent_result
+from kmeans_utils import k_means, print_k_means_result
+
+from linear_regression import linear_regression
+from one_hot_classification import (
+    fit_one_hot_linear_classification,
+    fit_one_hot_polynomial_classification,
+    predict_one_hot_linear_classification,
+    predict_one_hot_polynomial_classification,
+)
+from polynomial_regression import fit_polynomial_regression, predict_polynomial_regression
+from ridge_polynomial_regression import fit_ridge_poly_regression, predict_ridge_poly_regression
+from ridge_regression import fit_ridge_regression, predict_ridge_regression
+from pearson_correlation import pearson_correlation
+
+
+MENU_TEXT = """ML Computation CLI
+| 0. Exit                                                |
+| 1. Parse and inspect array                             |
+| 2. Solve Xw = y                                        |
+| 3. Solve wX = y                                        |
+| 4. Linear regression                                   |
+| 5. Polynomial regression                               |
+| 6. Ridge regression                                    |
+| 7. Ridge polynomial regression                         |
+| 8. One-hot linear classification                       |
+| 9. One-hot polynomial classification                   |
+| 10. Pearson correlation                                |
+| 11. Show cached input/result                           |
+| 12. Gradient descent                                   |
+| 13. Classification tree impurity                       |
+| 14. Regression tree MSE/split                          |
+| 15. K-means clustering                                 |
++--------------------------------------------------------+"""
+
+INPUT_HELP = (
+    "Input format: exactly one line. Separate rows with ';', e.g. 1 2; 3 4.\n"
+    "You may also paste one-line Python-style arrays such as [[1, 2], [3, 4]].\n"
+    "Shortcuts: '-' uses the last input array, '_' uses the last result array."
+)
+
+LAST_INPUT = None
+LAST_RESULT = None
+VERBOSE = True
+
+
+def clear():
+    # Avoid clearing redirected output or environments without a terminal.
+    if sys.stdout.isatty() and (os.name == "nt" or os.environ.get("TERM")):
+        os.system("cls" if os.name == "nt" else "clear")
+
+
+def print_section(title):
+    print(f"\n{title}\n{'=' * len(title)}")
+
+def cache_input(array):
+    """Store the last numeric input for reuse within this CLI session."""
+    global LAST_INPUT
+    LAST_INPUT = ensure_2d(array)
+    return LAST_INPUT
+
+
+def cache_result(array):
+    """Store the last numeric result for reuse within this CLI session."""
+    global LAST_RESULT
+    LAST_RESULT = ensure_2d(array)
+    return LAST_RESULT
+
+
+def prompt_float(prompt, default=None):
+    while True:
+        suffix = f" [{default}]" if default is not None else ""
+        raw = input(f"{prompt}{suffix}: ").strip()
+        if not raw and default is not None:
+            return float(default)
+        try:
+            return float(raw)
+        except ValueError:
+            print("Please enter a numeric value.")
+
+
+def prompt_int(prompt, default=None, minimum=None):
+    while True:
+        suffix = f" [{default}]" if default is not None else ""
+        raw = input(f"{prompt}{suffix}: ").strip()
+        if not raw and default is not None:
+            value = int(default)
+        else:
+            try:
+                value = int(raw)
+            except ValueError:
+                print("Please enter an integer.")
+                continue
+        if minimum is not None and value < minimum:
+            print(f"Please enter an integer greater than or equal to {minimum}.")
+            continue
+        return value
+
+
+def prompt_optional_int(prompt):
+    while True:
+        raw = input(f"{prompt} [none]: ").strip()
+        if not raw:
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            print("Please enter an integer or leave blank for none.")
+            continue
+        if value < 1:
+            print("Please enter an integer greater than or equal to 1, or leave blank for none.")
+            continue
+        return value
+
+
+def prompt_yes_no(prompt, default=True):
+    default_text = "Y/n" if default else "y/N"
+    while True:
+        raw = input(f"{prompt} [{default_text}]: ").strip().lower()
+        if not raw:
+            return default
+        if raw in {"y", "yes"}:
+            return True
+        if raw in {"n", "no"}:
+            return False
+        print("Please enter y or n.")
+
+
+def prompt_choice(prompt, options, default=None):
+    normalized = {option.lower(): option for option in options}
+    options_text = "/".join(options)
+    while True:
+        suffix = f" [{default}]" if default is not None else ""
+        raw = input(f"{prompt} ({options_text}){suffix}: ").strip().lower()
+        if not raw and default is not None:
+            return default
+        if raw in normalized:
+            return normalized[raw]
+        print(f"Please choose one of: {options_text}.")
+
+
+def prompt_optional_float(prompt):
+    while True:
+        raw = input(f"{prompt} [skip]: ").strip()
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            print("Please enter a numeric value or leave blank to skip.")
+            continue
+
+
+def prompt_gradient_cost_expression():
+    while True:
+        cost_expression = input("Cost function C(...): ").strip()
+        if not cost_expression:
+            print("Cost function is required.")
+            continue
+        try:
+            variables = infer_variables(cost_expression)
+        except Exception as exc:
+            print(f"Input error: {exc}")
+            continue
+        if not variables:
+            print("Cost function must contain at least one variable.")
+            continue
+        return cost_expression, variables
+
+
+def prompt_gradient_initial_values(variables):
+    variable_text = ", ".join(variables)
+    while True:
+        raw = input(f"Initial values for {variable_text} (comma-separated): ").strip().replace("−", "-")
+        if not raw:
+            print("Initial values are required.")
+            continue
+
+        parts = [part.strip() for part in raw.split(",")]
+        if any(not part for part in parts):
+            print("Please enter one numeric value per variable, separated by commas.")
+            continue
+        if len(parts) != len(variables):
+            print(f"Expected {len(variables)} initial values for {variable_text}, got {len(parts)}.")
+            continue
+
+        try:
+            return np.asarray([float(part) for part in parts], dtype=float)
+        except ValueError:
+            print("Please enter numeric initial values separated by commas.")
+
+
+def input_array(name, allow_last_result=True):
+    """Read a required numeric matrix, optionally reusing a cached array."""
+    while True:
+        print_section(f"Input {name}")
+        if VERBOSE:
+            print(INPUT_HELP)
+        line = input("> ").strip().replace("−", "-")
+        if not line:
+            print("Enter one line of input.")
+            continue
+
+        if line == "-":
+            if LAST_INPUT is None:
+                print("No cached input is available.")
+                continue
+            return cache_input(LAST_INPUT)
+
+        if line == "_" and allow_last_result:
+            if LAST_RESULT is None:
+                print("No cached result is available.")
+                continue
+            return cache_input(LAST_RESULT)
+
+        try:
+            return cache_input(parse_numeric_array(line))
+        except (SyntaxError, ValueError) as exc:
+            print(f"Input error: {exc}")
+            continue
+
+
+def input_optional_array(name, allow_last_result=True):
+    """Read an optional matrix; a blank input skips the operation."""
+    while True:
+        print_section(f"Input {name}")
+        if VERBOSE:
+            print(INPUT_HELP)
+        print("Leave this input empty to skip it and return to the main menu after fitting.")
+        line = input("> ").strip().replace("−", "-")
+        if not line:
+            return None
+
+        if line == "-":
+            if LAST_INPUT is None:
+                print("No cached input is available.")
+                continue
+            return cache_input(LAST_INPUT)
+
+        if line == "_" and allow_last_result:
+            if LAST_RESULT is None:
+                print("No cached result is available.")
+                continue
+            return cache_input(LAST_RESULT)
+
+        try:
+            return cache_input(parse_numeric_array(line))
+        except (SyntaxError, ValueError) as exc:
+            print(f"Input error: {exc}")
+            continue
+
+
+def input_target_array(name):
+    """Read numeric one-hot targets or a column of class labels."""
+    while True:
+        print_section(f"Input {name}")
+        if VERBOSE:
+            print(INPUT_HELP)
+        print("For classification targets, you may enter one-hot rows or labels such as class1;class2;class3.")
+        line = input("> ").strip().replace("−", "-")
+        if not line:
+            print("Enter one line of input.")
+            continue
+
+        try:
+            return parse_mixed_array(line)
+        except (SyntaxError, ValueError) as exc:
+            print(f"Input error: {exc}")
+            continue
+
+
+def system_shape_description(matrix):
+    rows, cols = matrix.shape
+    if rows > cols:
+        return "overdetermined"
+    if rows < cols:
+        return "underdetermined"
+    return "evendetermined"
+
+
+def print_solve_result(title, coefficient_matrix, target_matrix, result_name, orient_result=lambda value: value):
+    """Solve a linear system, report consistency and cache the selected solution."""
+    rows, variables = coefficient_matrix.shape
+    system_shape = system_shape_description(coefficient_matrix)
+    rank_coefficients = np.linalg.matrix_rank(coefficient_matrix)
+    rank_augmented = np.linalg.matrix_rank(np.hstack((coefficient_matrix, target_matrix)))
+    # Equal coefficient and augmented ranks indicate a consistent system.
+    is_consistent = rank_coefficients == rank_augmented
+
+    print_section(title)
+    print(f"system: {system_shape} ({rows} equations, {variables} unknowns)")
+    print(f"rank(coefficients): {rank_coefficients}")
+    print(f"rank(augmented): {rank_augmented}")
+
+    solution, _, _, _ = np.linalg.lstsq(coefficient_matrix, target_matrix, rcond=None)
+    display_solution = orient_result(solution)
+    predicted_target = coefficient_matrix @ solution
+    residual = predicted_target - target_matrix
+    mean_squared_error = np.mean(np.square(residual), axis=0, keepdims=True)
+    # This is residual RMSE, not an estimate of coefficient standard error.
+    standard_error = np.sqrt(mean_squared_error)
+
+    if is_consistent:
+        if rank_coefficients == variables:
+            print("solution: unique exact solution")
+        else:
+            print("solution: infinitely many exact solutions; showing one minimum-norm solution")
+        pretty_print_array(result_name, display_solution, show_python=False)
+        pretty_print_array("residual RMSE", orient_result(standard_error), show_python=False)
+        pretty_print_array("mse", orient_result(mean_squared_error), show_python=False)
+        cache_result(display_solution)
+        return
+
+    print("solution: no exact solution")
+    pretty_print_array(f"{result_name}_hat", display_solution, show_python=False)
+    pretty_print_array("residual", orient_result(residual), show_python=False)
+    pretty_print_array("residual RMSE", orient_result(standard_error), show_python=False)
+    pretty_print_array("mse", orient_result(mean_squared_error), show_python=False)
+    cache_result(display_solution)
+
+
+def inspect_array_details(array):
+    """Display rank, determinant and applicable matrix inverses."""
+    rows, cols = array.shape
+    rank = np.linalg.matrix_rank(array)
+    print(f"shape: {rows} x {cols}")
+    print(f"rank: {rank}")
+
+    is_square = rows == cols
+    if is_square:
+        determinant = np.linalg.det(array)
+        print("determinant exists: yes")
+        print(f"determinant: {format_number(determinant)}")
+    else:
+        print("determinant exists: no")
+
+    inverse_exists = is_square and rank == rows
+    left_inverse_exists = rank == cols
+    right_inverse_exists = rank == rows
+    print(f"inverse exists: {'yes' if inverse_exists else 'no'}")
+    print(f"left inverse exists: {'yes' if left_inverse_exists else 'no'}")
+    print(f"right inverse exists: {'yes' if right_inverse_exists else 'no'}")
+
+    if inverse_exists:
+        pretty_print_array("inverse", np.linalg.inv(array), show_python=False)
+    if left_inverse_exists:
+        left_inverse = np.linalg.pinv(array)
+        pretty_print_array("left_inverse", left_inverse, show_python=False)
+    if right_inverse_exists:
+        right_inverse = np.linalg.pinv(array)
+        pretty_print_array("right_inverse", right_inverse, show_python=False)
+
+
+def inspect_array():
+    array = input_array("array")
+    cache_result(array)
+    pretty_print_array("array", array)
+    inspect_array_details(array)
+
+
+def run_solve():
+    X = input_array("X")
+    y = input_array("y")
+    validate_same_sample_count(X, y)
+    print_solve_result("Solve Xw = y", X, y, "w")
+
+
+def run_left_solve():
+    """Transpose wX = y into a standard least-squares system, then transpose back."""
+    X = input_array("X")
+    y = input_array("y")
+    if X.shape[1] != y.shape[1]:
+        raise ValueError(
+            f"Column count mismatch: X has {X.shape[1]} columns but y has {y.shape[1]} columns."
+        )
+
+    print_solve_result("Solve wX = y", X.T, y.T, "w", orient_result=lambda value: value.T)
+
+
+def run_linear_regression():
+    X = input_array("X")
+    Y = input_array("Y")
+    validate_same_sample_count(X, Y)
+
+    include_bias = prompt_yes_no("Add bias/offset term (n if X already has a ones column)", default=True)
+    X_model = add_bias_column(X) if include_bias else X
+
+    _, w, _, _, _ = linear_regression(X_model, Y)
+    cache_result(w)
+
+    X_test = input_optional_array("X_test")
+    if X_test is None:
+        return
+    validate_same_feature_count(X, X_test)
+    X_test_model = add_bias_column(X_test) if include_bias else X_test
+    y_predicted = X_test_model @ w
+    pretty_print_array("y_predicted", y_predicted, show_python=False, show_rank=False)
+    print_optional_test_error(y_predicted)
+    cache_result(y_predicted)
+
+
+def run_polynomial_regression():
+    X = input_array("X")
+    Y = input_array("Y")
+    validate_same_sample_count(X, Y)
+
+    order = prompt_int("Polynomial order (degree; 2 is the default, not the maximum)", default=2, minimum=1)
+    print("Polynomial regression already includes the constant term. Do not add a manual offset column.")
+    poly, _, w, _, _ = fit_polynomial_regression(X, Y, order=order)
+    cache_result(w)
+
+    X_test = input_optional_array("X_test")
+    if X_test is None:
+        return
+    validate_same_feature_count(X, X_test)
+    y_predicted = predict_polynomial_regression(poly, w, X_test)
+    print_optional_test_error(y_predicted)
+    cache_result(y_predicted)
+
+
+def run_ridge_regression():
+    X = input_array("X")
+    Y = input_array("Y")
+    validate_same_sample_count(X, Y)
+
+    ridge_lambda = prompt_float("Lambda (must be >= 0; bias is regularised)", default=1.0)
+    form = prompt_choice("Ridge form", ["auto", "primal form", "dual form"], default="auto")
+    include_bias = prompt_yes_no("Add bias/offset term (n if X already has a ones column)", default=True)
+    X_model = add_bias_column(X) if include_bias else X
+
+    _, _, w, _, _ = fit_ridge_regression(X_model, Y, ridge_lambda=ridge_lambda, form=form)
+    cache_result(w)
+
+    X_test = input_optional_array("X_test")
+    if X_test is None:
+        return
+    validate_same_feature_count(X, X_test)
+    X_test_model = add_bias_column(X_test) if include_bias else X_test
+    y_predicted = predict_ridge_regression(w, X_test_model)
+    print_optional_test_error(y_predicted)
+    cache_result(y_predicted)
+
+
+def run_ridge_polynomial_regression():
+    X = input_array("X")
+    Y = input_array("Y")
+    validate_same_sample_count(X, Y)
+
+    ridge_lambda = prompt_float("Lambda (must be >= 0; bias is regularised)", default=1.0)
+    order = prompt_int("Polynomial order (degree; 2 is the default, not the maximum)", default=2, minimum=1)
+    form = prompt_choice("Ridge form", ["auto", "primal form", "dual form"], default="auto")
+    print("Polynomial regression already includes the constant term. Do not add a manual offset column.")
+    poly, _, _, w, _, _ = fit_ridge_poly_regression(X, Y, ridge_lambda=ridge_lambda, order=order, form=form)
+    cache_result(w)
+
+    X_test = input_optional_array("X_test")
+    if X_test is None:
+        return
+    validate_same_feature_count(X, X_test)
+    y_predicted = predict_ridge_poly_regression(poly, w, X_test)
+    print_optional_test_error(y_predicted)
+    cache_result(y_predicted)
+
+
+def print_optional_test_error(y_predicted):
+    """Report test error if matching target values are supplied."""
+    Y_test = input_optional_array("Y_test")
+    if Y_test is None:
+        return
+    validate_same_sample_count(y_predicted, Y_test)
+    if y_predicted.shape[1] != Y_test.shape[1]:
+        raise ValueError(
+            f"Output count mismatch: y_predicted has {y_predicted.shape[1]} column(s) "
+            f"but Y_test has {Y_test.shape[1]} column(s)."
+        )
+    print_error_summary(Y_test, y_predicted, prefix="test")
+
+
+def run_one_hot_linear_classification():
+    X = input_array("X")
+    Y = input_target_array("Y (one-hot or class labels)")
+    validate_same_sample_count(X, Y)
+    include_bias = prompt_yes_no("Add bias/offset term (n if X already has a ones column)", default=True)
+    X_model = add_bias_column(X) if include_bias else X
+
+    _, w, _, class_labels, _, _ = fit_one_hot_linear_classification(X_model, Y)
+    cache_result(w)
+
+    X_test = input_optional_array("X_test")
+    if X_test is None:
+        return
+    validate_same_feature_count(X, X_test)
+    X_test_model = add_bias_column(X_test) if include_bias else X_test
+    y_predicted = predict_one_hot_linear_classification(w, X_test_model, class_labels=class_labels)
+    cache_result(y_predicted)
+
+
+def run_one_hot_polynomial_classification():
+    X = input_array("X")
+    Y = input_target_array("Y (one-hot or class labels)")
+    validate_same_sample_count(X, Y)
+
+    order = prompt_int("Polynomial order (degree; 2 is the default, not the maximum)", default=2, minimum=1)
+    print("Polynomial classification already includes the constant term. Do not add a manual offset column.")
+    poly, _, w, _, class_labels, _, _ = fit_one_hot_polynomial_classification(X, Y, order=order)
+    cache_result(w)
+
+    X_test = input_optional_array("X_test")
+    if X_test is None:
+        return
+    validate_same_feature_count(X, X_test)
+    y_predicted = predict_one_hot_polynomial_classification(poly, w, X_test, class_labels=class_labels)
+    cache_result(y_predicted)
+
+
+def run_pearson_correlation():
+    X = input_array("X")
+    Y = input_array("Y")
+    cache_result(pearson_correlation(X, Y))
+
+
+def run_gradient_descent():
+    print_section("Gradient Descent")
+    print("Use arithmetic and math functions, e.g. x**2 + x*y**2 or sin(w)**2.")
+    cost_expression, variables = prompt_gradient_cost_expression()
+    print(f"Variables: {', '.join(variables)}")
+
+    initial_values = prompt_gradient_initial_values(variables)
+    learning_rate = prompt_float("Learning rate", default=0.1)
+    iterations = prompt_int("Number of iterations", default=10, minimum=1)
+    tolerance = prompt_optional_float("Tolerance")
+    expression, gradient_expressions, history = gradient_descent(
+        cost_expression,
+        variables=variables,
+        initial_values=initial_values,
+        learning_rate=learning_rate,
+        iterations=iterations,
+        tolerance=tolerance,
+    )
+    print_gradient_descent_result(expression, variables, gradient_expressions, history)
+    cache_result(history[-1]["values"].reshape(-1, 1))
+
+
+def run_classification_tree_impurity():
+    print_section("Classification Tree Impurity")
+    print("Enter one row per node; columns are class counts. For a depth-1 overall impurity, enter child nodes only.")
+    class_counts = input_array("class counts by node")
+    measure = prompt_choice("Impurity measure", ["all", "gini", "entropy", "misclassification"], default="all")
+    print_classification_impurity_summary(class_counts, measure=measure)
+
+
+def run_regression_tree_mse():
+    print_section("Regression Tree MSE/Split")
+    print("Enter one-dimensional x values and matching y values. A threshold uses left: x <= threshold, right: x > threshold.")
+    X = input_array("x values")
+    Y = input_array("y values")
+    validate_same_sample_count(X, Y)
+    threshold = prompt_optional_float("Decision threshold")
+    if threshold is not None:
+        summary = regression_threshold_summary(X, Y, threshold)
+        print_regression_threshold_summary(summary)
+        cache_result([[summary["root_mse"]], [summary["overall_mse"]]])
+
+    if prompt_yes_no("Find best one-level regression-tree split", default=threshold is None):
+        best, summaries = find_best_regression_split(X, Y)
+        print_regression_split_candidates(summaries)
+        print("Best split:")
+        print_regression_threshold_summary(best)
+        cache_result([[best["threshold"]], [best["overall_mse"]]])
+
+
+def run_k_means():
+    print_section("K-means Clustering")
+    print("Input rows are feature vectors. Centroid rows define k. Cluster labels are shown as 1..k.")
+    X = input_array("points")
+    centroids = input_array("initial centroids")
+    max_iterations = prompt_optional_int("Max iterations")
+    history = k_means(X, centroids, max_iterations=max_iterations)
+    print_k_means_result(history)
+    if history:
+        cache_result(history[-1]["centroids"])
+
+
+def show_cache():
+    print_section("Cached Arrays")
+    if LAST_INPUT is None:
+        print("Last input: [empty]")
+    else:
+        pretty_print_array("last_input", LAST_INPUT)
+
+    if LAST_RESULT is None:
+        print("Last result: [empty]")
+    else:
+        pretty_print_array("last_result", LAST_RESULT)
+
+
+def process_input():
+    """Dispatch one menu choice; return False when the user chooses to exit."""
+    print(MENU_TEXT)
+    option = input("Choose an option: ").strip().lower()
+
+    actions = {
+        "1": inspect_array,
+        "inspect": inspect_array,
+        "2": run_solve,
+        "solve": run_solve,
+        "xw=y": run_solve,
+        "3": run_left_solve,
+        "left solve": run_left_solve,
+        "wx=y": run_left_solve,
+        "4": run_linear_regression,
+        "linear": run_linear_regression,
+        "lin": run_linear_regression,
+        "5": run_polynomial_regression,
+        "poly": run_polynomial_regression,
+        "polynomial": run_polynomial_regression,
+        "6": run_ridge_regression,
+        "ridge": run_ridge_regression,
+        "7": run_ridge_polynomial_regression,
+        "ridgepoly": run_ridge_polynomial_regression,
+        "ridge-polynomial": run_ridge_polynomial_regression,
+        "8": run_one_hot_linear_classification,
+        "onehot": run_one_hot_linear_classification,
+        "classification": run_one_hot_linear_classification,
+        "9": run_one_hot_polynomial_classification,
+        "onehotpoly": run_one_hot_polynomial_classification,
+        "polyclass": run_one_hot_polynomial_classification,
+        "10": run_pearson_correlation,
+        "pearson": run_pearson_correlation,
+        "corr": run_pearson_correlation,
+        "11": show_cache,
+        "cache": show_cache,
+        "12": run_gradient_descent,
+        "gd": run_gradient_descent,
+        "gradient": run_gradient_descent,
+        "gradient descent": run_gradient_descent,
+        "13": run_classification_tree_impurity,
+        "gini": run_classification_tree_impurity,
+        "entropy": run_classification_tree_impurity,
+        "impurity": run_classification_tree_impurity,
+        "14": run_regression_tree_mse,
+        "tree mse": run_regression_tree_mse,
+        "regression tree": run_regression_tree_mse,
+        "split": run_regression_tree_mse,
+        "15": run_k_means,
+        "kmeans": run_k_means,
+        "k-means": run_k_means,
+        "k means": run_k_means,
+    }
+
+    if option in {"0", "exit", "quit", "q"}:
+        return False
+
+    action = actions.get(option)
+    if action is None:
+        print("Unknown option.")
+    else:
+        try:
+            action()
+        except KeyboardInterrupt:
+            print("\nReturning to main menu.")
+            clear()
+            return True
+
+    try:
+        input("\nPress Enter to continue...")
+    except KeyboardInterrupt:
+        print("\nReturning to main menu.")
+    clear()
+    return True
+
+
+def main():
+    """Run the interactive menu until exit or keyboard interruption."""
+    clear()
+    while True:
+        try:
+            if not process_input():
+                return
+        except (KeyboardInterrupt, EOFError):
+            print("\nExiting.")
+            return
+        except Exception as exc:
+            print(f"\nERROR: {exc}")
+            if not isinstance(exc, (ValueError, np.linalg.LinAlgError)):
+                print_exc()
+            try:
+                input("\nPress Enter to continue...")
+            except (KeyboardInterrupt, EOFError):
+                return
+            clear()
+
+
+if __name__ == "__main__":
+    main()
