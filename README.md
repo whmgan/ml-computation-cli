@@ -8,9 +8,16 @@ This focuses on a standalone CLI, numerical validation, maintainability, documen
 
 <img width="543" height="395" alt="image" src="https://github.com/user-attachments/assets/a6a794ec-caa2-4a8d-b509-2cde038bc821" />
 
-## Demonstration
-
 The toolkit provides 15 interactive numerical computing and machine learning operations.
+
+## Linear Regression Demonstration
+
+The following example demonstrates fitting a linear
+regression model to a synthetic dataset, calculating
+model weights, generating a prediction for an unseen
+input, and evaluating prediction error.
+
+<img width="622" height="881" alt="image" src="https://github.com/user-attachments/assets/569e3d61-5c5e-4692-bedb-500b081b8ab8" />
 
 ## Features
 
