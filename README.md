@@ -2,7 +2,7 @@
 
 A terminal-based Python toolkit for automating numerical calculations and introductory machine learning workflows. It combines 15 menu operations, reusable computation modules, matrix input caching and transparent intermediate results in one offline interface.
 
-This project is an **AI-assisted adaptation** of [hykzr's MIT-licensed solver](https://github.com/hykzr/ee2211-solver), rather than an implementation written entirely from scratch. The portfolio version focuses on a standalone CLI, numerical validation, maintainability, documentation and reproducible testing. See [development notes and attribution](docs/development.md).
+This focuses on a standalone CLI, numerical validation, maintainability, documentation and reproducible testing. See [development notes and attribution](docs/development.md).
 
 ## Features
 
