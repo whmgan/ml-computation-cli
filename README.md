@@ -4,6 +4,14 @@ A terminal-based Python toolkit for automating numerical calculations and introd
 
 This focuses on a standalone CLI, numerical validation, maintainability, documentation and reproducible testing. See [development notes and attribution](docs/development.md).
 
+## Interactive CLI Menu
+
+<img width="543" height="395" alt="image" src="https://github.com/user-attachments/assets/a6a794ec-caa2-4a8d-b509-2cde038bc821" />
+
+## Demonstration
+
+The toolkit provides 15 interactive numerical computing and machine learning operations.
+
 ## Features
 
 | Menu | Operation |
